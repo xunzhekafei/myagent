@@ -1,4 +1,4 @@
 -r requirements.txt
 fastapi>=0.115,<1
-uvicorn[standard]>=0.34,<1
+uvicorn[standard]>=0.55.0,<1
 reportlab>=5.1,<6

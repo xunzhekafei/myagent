@@ -12,6 +12,8 @@
 - [快速开始](#快速开始)
 - [跑一场模拟面试](#跑一场模拟面试)
 - [架构与目录](#架构与目录)
+- [完整项目结构](#完整项目结构)
+- [核心 Agent 循环](#核心-agent-循环)
 - [数据与会话](#数据与会话)
 - [开发与测试](#开发与测试)
 - [配置与常见问题](#配置与常见问题)
@@ -269,6 +271,136 @@ CLI：agent.py → chat_loop → ask → agent_loop
 
 `agent.py` 的主循环手动处理模型请求、工具调用和结果回传，使用 SDK 的 `messages.stream()` 接收增量文本。
 Web 通过事件回调接收输出；CLI 继续打印到终端。Web 隔离模式不接入 CLI 的全局 hooks、记忆、cron、团队和会话状态。
+
+### 完整项目结构
+
+```text
+myagent/
+├─ agent.py                     # 兼容入口：主循环、hooks、Goal、CLI 启动
+├─ agent_core/                  # 共享配置（根目录保留同名兼容入口）
+│  ├─ settings.py               # 环境变量解析
+│  ├─ providers.py              # DeepSeek / Kimi 提供商配置
+│  ├─ logging_setup.py          # JSON 日志与 request_id
+│  ├─ cron_utils.py             # cron 表达式匹配
+│  └─ interview_spec.py         # 评分维度、权重、版本
+├─ runtime/                     # Agent 运行时能力
+│  ├─ workflow.py               # Workflow journal、并发、注册表
+│  ├─ mcp.py                    # MCP server 与工具接入
+│  ├─ skills.py                 # 技能加载与 system prompt
+│  ├─ compaction.py             # 上下文压缩管线
+│  ├─ tasks.py                  # 持久化任务图
+│  ├─ cron.py                   # 定时任务模型与队列
+│  ├─ memory.py                 # 跨会话记忆
+│  ├─ session.py                # 会话存档
+│  ├─ team.py                   # MessageBus 与团队协议
+│  ├─ teammate.py               # 队友 WORK/IDLE 运行时
+│  ├─ workspace.py              # 文件、bash、后台任务、todo、技能工具
+│  ├─ commands.py               # CLI 命令注册表与会话命令
+│  ├─ tools.py                  # 各模块工具的统一注册表
+│  └─ errors.py                 # 通用错误类型
+├─ interview/                   # 面试领域
+│  ├─ bank.py                   # 题库加载与检索
+│  ├─ scoring.py                # 证据校验、逐题评分、报告 workflow
+│  ├─ records.py                # 面试报告存档
+│  ├─ data/                     # 11073 道题（JSON）+ 来源说明
+│  └─ import_*.py               # 题库导入脚本
+├─ backend/                     # FastAPI 服务
+│  ├─ app.py                    # 路由、鉴权、静态页面
+│  ├─ service.py                # 场次执行队列与回合状态
+│  ├─ sessions.py               # SQLite 快照与事件日志
+│  ├─ agent_adapter.py          # Web 会话与 Agent 运行时的适配层
+│  ├─ interview_memory.py       # 结构化面试笔记
+│  ├─ profile.py                # 跨场次成长画像
+│  ├─ report_export.py          # Markdown / PDF 报告导出
+│  ├─ auth.py                   # 评审登录与签名 cookie
+│  ├─ ratelimit.py              # 限流
+│  ├─ metrics.py                # Prometheus 指标
+│  ├─ speech.py                 # ASR / TTS 协议
+│  └─ whisper_asr.py            # 本地 faster-whisper
+├─ frontend/                    # React + TypeScript + Vite
+│  ├─ src/App.tsx               # 面试设置、历史场次、对话与恢复
+│  ├─ src/components/           # 报告、对话等页面组件
+│  ├─ src/api.ts / types.ts     # HTTP / WebSocket 入口与类型
+│  ├─ src/style.css             # 响应式样式
+│  └─ package.json              # 前端构建配置
+├─ evals/                       # 面试官评测集与校准脚本
+├─ skills/                      # 面试官、代码审查、API 使用技能
+├─ tests/                       # 离线测试、Web 测试、E2E
+├─ tools/                       # 备份、压测、依赖锁等维护脚本
+├─ deploy/                      # systemd 备份 timer
+├─ documents/                   # 运行时、Web 协议、部署与进度文档
+├─ .github/workflows/           # CI（Linux / Windows）
+├─ requirements*.txt            # 基础 / Web / 语音 / 开发依赖
+├─ Dockerfile
+├─ docker-compose.yml
+├─ start-web.ps1 / start.ps1    # 本地启动脚本
+└─ .env.example
+```
+
+运行产物（已 gitignore）：`.memory/`、`.sessions/`、`.tasks/`、`.interviews/`、`.runtime/`、`.transcripts/`。
+
+### 核心 Agent 循环
+
+```mermaid
+flowchart TB
+    subgraph INPUT["面试数据输入"]
+        MSG["session.messages<br/>历史问答（Web: SQLite / CLI: .sessions）"]
+        CONTEXT["候选人资料 + 轮数计划 + 面试技能"]
+        NOTES["结构化面试笔记<br/>项目 / 角色声明 / 待问点<br/>（每轮后台更新）"]
+        BANK["题库<br/>interview/data/*.json"]
+        ANSWER["候选人回答<br/>WebSocket answer / CLI 输入"]
+    end
+
+    subgraph LOOP["Agent Loop"]
+        ASSEMBLE["select_history + 组装 system prompt<br/>技能 / 笔记 / 档案 / 配额"]
+        PREP["ContextCompactor.prepare<br/>超限时裁剪 / 摘要"]
+        MODEL["模型流式推理<br/>messages.stream()"]
+        DECIDE{"有 tool_use？"}
+        TOOL["工具调用<br/>search_questions / load_skill"]
+        RESULT["tool_result 回填"]
+        FINAL["生成本轮问题<br/>一次只问一个问句"]
+    end
+
+    subgraph OUTPUT["输出与回写"]
+        STREAM["流式事件 reply.delta<br/>前端展示"]
+        STORE["写回 session.messages<br/>SQLite 快照 / 事件"]
+    end
+
+    subgraph REPORT["结束面试"]
+        REPORT_MODULE["报告生成模块<br/>逐题评分 + 证据校验 + 汇总<br/>JSON / SQLite / Markdown / PDF"]
+    end
+
+    ANSWER --> MSG
+    MSG --> ASSEMBLE
+    CONTEXT --> ASSEMBLE
+    NOTES --> ASSEMBLE
+    ASSEMBLE --> PREP
+
+    PREP --> MODEL
+    MODEL --> DECIDE
+    DECIDE -- 是 --> TOOL
+    BANK --> TOOL
+    TOOL --> RESULT
+    RESULT --> PREP
+    DECIDE -- 否 --> FINAL
+
+    FINAL --> STREAM
+    FINAL --> STORE
+    STORE -.-> NOTES
+    STORE -->|未结束，等待下一轮| ANSWER
+    STORE -->|点击结束面试| REPORT_MODULE
+```
+
+实线是 Web 面试主链路，虚线是面试笔记的后台回写。报告模块内部仍然包含「逐题评分 → evidence 校验 → 代码聚合 → 导出」，这里合并成一个节点，避免主图过大。
+
+| 数据 | 读入 / 产生 | 写出 / 去向 |
+| --- | --- | --- |
+| `session.messages` | 每轮回答后进入 `select_history` | 问题与回答写回 SQLite 快照和事件日志 |
+| 候选人资料、轮数计划 | 每轮组装 system prompt | 只影响本轮提示，不单独落盘 |
+| 结构化面试笔记 | 组装前注入「项目 / 角色 / 待问点」 | 回答后后台更新，下一轮再读入 |
+| 技能与题库 | 技能进 system prompt，题库由 `search_questions` 检索 | 题库不写回，只作为工具结果 |
+| `.transcripts/` | CLI 报告缺少显式记录时用于重建问答 | 上下文压缩/裁剪时归档 |
+| 报告生成模块 | 结束面试后读取 `session.messages`，逐题评分并汇总 | Web 存 SQLite，并导出 Markdown/PDF；CLI 存 `.interviews/` |
 
 | 路径 | 职责 |
 | --- | --- |
